@@ -1,5 +1,11 @@
 # NVIDIA OpenShell
 
+> **BeforeWire ForkCell runtime fork.** This branch is pinned by
+> `beforewire/forkcell` and carries a narrow workspace-substrate patch for
+> ForkCell's fast checkpoint/restore path. For the ForkCell-specific scope,
+> pinned commit, and non-goals, see [`FORKCELL.md`](FORKCELL.md). For general
+> OpenShell usage, prefer the upstream NVIDIA project and release channels.
+
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/NVIDIA/OpenShell/blob/main/LICENSE)
 [![PyPI](https://img.shields.io/badge/PyPI-openshell-orange?logo=pypi)](https://pypi.org/project/openshell/)
 [![Security Policy](https://img.shields.io/badge/Security-Report%20a%20Vulnerability-red)](SECURITY.md)
