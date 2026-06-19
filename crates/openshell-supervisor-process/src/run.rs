@@ -79,6 +79,12 @@ pub async fn run_process(
     #[cfg(unix)]
     crate::process::prepare_filesystem(policy)?;
 
+    // Native workspace substrates may need privileged mount setup. Do this
+    // before the supervisor seccomp prelude blocks mount syscalls.
+    #[cfg(target_os = "linux")]
+    let _workspace_substrate = crate::process::prepare_workspace_substrate_from_env()
+        .map_err(|err| miette::miette!("Failed to prepare workspace substrate config: {err}"))?;
+
     // Eagerly fetch initial settings and install the agent skill if the
     // proposals flag is on at startup, rather than waiting for the policy
     // poll loop's first tick. In offline/file-mode there is no gateway, so

@@ -746,6 +746,254 @@ fn driver_config_allows_explicit_writable_volume_mounts() {
 }
 
 #[test]
+fn driver_config_accepts_forkcell_workspace_contract() {
+    let mut sandbox = test_sandbox();
+    let template = sandbox.spec.as_mut().unwrap().template.as_mut().unwrap();
+    template.driver_config = Some(json_struct(serde_json::json!({
+        "workspace": {
+            "type": "forkcell_overlay",
+            "volume": "forkcell-work-cellid",
+            "target": "/sandbox/work/",
+            "lower_subpath": "layers/base",
+            "upper_subpath": "layers/run-upper",
+            "work_subpath": "layers/run-work",
+            "merged_subpath": "layers/merged",
+            "checkpoint_id": "chk_123"
+        }
+    })));
+
+    let cfg = docker_driver_config(template, false).unwrap();
+
+    assert!(matches!(
+        cfg.workspace,
+        Some(DockerWorkspaceConfig::ForkcellOverlay { .. })
+    ));
+}
+
+#[test]
+fn driver_config_passes_workspace_config_to_supervisor() {
+    let mut sandbox = test_sandbox();
+    let template = sandbox.spec.as_mut().unwrap().template.as_mut().unwrap();
+    template.driver_config = Some(json_struct(serde_json::json!({
+        "workspace": {
+            "type": "forkcell_overlay",
+            "volume": "forkcell-work-cellid",
+            "target": "/sandbox/work",
+            "lower_subpath": "layers/base",
+            "upper_subpath": "layers/run-upper",
+            "work_subpath": "layers/run-work",
+            "merged_subpath": "layers/merged",
+            "checkpoint_id": "chk_123"
+        }
+    })));
+
+    let body = build_container_create_body(&sandbox, &runtime_config()).unwrap();
+    let env = body.env.expect("container env should be set");
+    let workspace = env
+        .iter()
+        .find_map(|pair| {
+            pair.strip_prefix(&format!(
+                "{}=",
+                openshell_core::sandbox_env::WORKSPACE_CONFIG
+            ))
+        })
+        .expect("workspace config env should be set");
+    let workspace: serde_json::Value = serde_json::from_str(workspace).unwrap();
+
+    assert_eq!(workspace["type"], "forkcell_overlay");
+    assert_eq!(workspace["volume"], "forkcell-work-cellid");
+    assert_eq!(workspace["target"], "/sandbox/work");
+    assert_eq!(workspace["backing_path"], WORKSPACE_BACKING_MOUNT_PATH);
+    assert_eq!(workspace["checkpoint_id"], "chk_123");
+}
+
+#[test]
+fn driver_config_mounts_workspace_backing_volume() {
+    let mut sandbox = test_sandbox();
+    let template = sandbox.spec.as_mut().unwrap().template.as_mut().unwrap();
+    template.driver_config = Some(json_struct(serde_json::json!({
+        "workspace": {
+            "type": "forkcell_overlay",
+            "volume": "forkcell-work-cellid",
+            "target": "/sandbox/work",
+            "lower_subpath": "layers/base",
+            "upper_subpath": "layers/run-upper",
+            "work_subpath": "layers/run-work",
+            "merged_subpath": "layers/merged",
+            "checkpoint_id": "chk_123"
+        }
+    })));
+
+    let body = build_container_create_body(&sandbox, &runtime_config()).unwrap();
+    let mounts = body
+        .host_config
+        .unwrap()
+        .mounts
+        .expect("workspace backing volume mount should be set");
+
+    assert_eq!(mounts.len(), 1);
+    assert_eq!(mounts[0].typ, Some(MountTypeEnum::VOLUME));
+    assert_eq!(mounts[0].source.as_deref(), Some("forkcell-work-cellid"));
+    assert_eq!(
+        mounts[0].target.as_deref(),
+        Some(WORKSPACE_BACKING_MOUNT_PATH)
+    );
+    assert_eq!(mounts[0].read_only, Some(false));
+}
+
+#[test]
+fn driver_config_rejects_workspace_target_outside_workdir() {
+    let mut sandbox = test_sandbox();
+    let template = sandbox.spec.as_mut().unwrap().template.as_mut().unwrap();
+    template.driver_config = Some(json_struct(serde_json::json!({
+        "workspace": {
+            "type": "forkcell_overlay",
+            "volume": "forkcell-work-cellid",
+            "target": "/sandbox/cache",
+            "lower_subpath": "layers/base",
+            "upper_subpath": "layers/run-upper",
+            "work_subpath": "layers/run-work",
+            "merged_subpath": "layers/merged",
+            "checkpoint_id": "chk_123"
+        }
+    })));
+
+    let err = docker_driver_config(template, false).unwrap_err();
+
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    assert!(err.message().contains("must be '/sandbox/work'"));
+}
+
+#[test]
+fn driver_config_rejects_workspace_root_target() {
+    let mut sandbox = test_sandbox();
+    let template = sandbox.spec.as_mut().unwrap().template.as_mut().unwrap();
+    template.driver_config = Some(json_struct(serde_json::json!({
+        "workspace": {
+            "type": "forkcell_overlay",
+            "volume": "forkcell-work-cellid",
+            "target": "/sandbox",
+            "lower_subpath": "layers/base",
+            "upper_subpath": "layers/run-upper",
+            "work_subpath": "layers/run-work",
+            "merged_subpath": "layers/merged",
+            "checkpoint_id": "chk_123"
+        }
+    })));
+
+    let err = docker_driver_config(template, false).unwrap_err();
+
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    assert!(
+        err.message()
+            .contains("reserved for the OpenShell workspace")
+    );
+}
+
+#[test]
+fn driver_config_rejects_workspace_parent_subpath() {
+    let mut sandbox = test_sandbox();
+    let template = sandbox.spec.as_mut().unwrap().template.as_mut().unwrap();
+    template.driver_config = Some(json_struct(serde_json::json!({
+        "workspace": {
+            "type": "forkcell_overlay",
+            "volume": "forkcell-work-cellid",
+            "target": "/sandbox/work",
+            "lower_subpath": "../base",
+            "upper_subpath": "layers/run-upper",
+            "work_subpath": "layers/run-work",
+            "merged_subpath": "layers/merged",
+            "checkpoint_id": "chk_123"
+        }
+    })));
+
+    let err = docker_driver_config(template, false).unwrap_err();
+
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    assert!(err.message().contains("workspace lower_subpath"));
+}
+
+#[test]
+fn driver_config_rejects_workspace_duplicate_mount_target() {
+    let mut sandbox = test_sandbox();
+    let template = sandbox.spec.as_mut().unwrap().template.as_mut().unwrap();
+    template.driver_config = Some(json_struct(serde_json::json!({
+        "workspace": {
+            "type": "forkcell_overlay",
+            "volume": "forkcell-work-cellid",
+            "target": "/sandbox/work",
+            "lower_subpath": "layers/base",
+            "upper_subpath": "layers/run-upper",
+            "work_subpath": "layers/run-work",
+            "merged_subpath": "layers/merged",
+            "checkpoint_id": "chk_123"
+        },
+        "mounts": [{
+            "type": "volume",
+            "source": "work-nfs",
+            "target": "/sandbox/work"
+        }]
+    })));
+
+    let err = docker_driver_config(template, false).unwrap_err();
+
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    assert!(err.message().contains("duplicates a mount target"));
+}
+
+#[test]
+fn driver_config_rejects_workspace_duplicate_backing_mount_target() {
+    let mut sandbox = test_sandbox();
+    let template = sandbox.spec.as_mut().unwrap().template.as_mut().unwrap();
+    template.driver_config = Some(json_struct(serde_json::json!({
+        "workspace": {
+            "type": "forkcell_overlay",
+            "volume": "forkcell-work-cellid",
+            "target": "/sandbox/work",
+            "lower_subpath": "layers/base",
+            "upper_subpath": "layers/run-upper",
+            "work_subpath": "layers/run-work",
+            "merged_subpath": "layers/merged",
+            "checkpoint_id": "chk_123"
+        },
+        "mounts": [{
+            "type": "volume",
+            "source": "work-nfs",
+            "target": "/var/lib/openshell/workspace"
+        }]
+    })));
+
+    let err = docker_driver_config(template, false).unwrap_err();
+
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    assert!(err.message().contains("backing target"));
+}
+
+#[test]
+fn driver_config_rejects_unknown_workspace_fields() {
+    let mut sandbox = test_sandbox();
+    let template = sandbox.spec.as_mut().unwrap().template.as_mut().unwrap();
+    template.driver_config = Some(json_struct(serde_json::json!({
+        "workspace": {
+            "type": "forkcell_overlay",
+            "volume": "forkcell-work-cellid",
+            "target": "/sandbox/work",
+            "lower_subpath": "layers/base",
+            "upper_subpath": "layers/run-upper",
+            "work_subpath": "layers/run-work",
+            "merged_subpath": "layers/merged",
+            "checkpoint_id": "chk_123",
+            "bind": "/tmp/unsafe"
+        }
+    })));
+
+    let err = docker_driver_config(template, false).unwrap_err();
+
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    assert!(err.message().contains("unknown field"));
+}
+
+#[test]
 fn driver_config_rejects_bind_mounts_unless_enabled() {
     let mut sandbox = test_sandbox();
     sandbox

@@ -33,6 +33,7 @@ const SUPERVISOR_ONLY_ENV_VARS: &[&str] = &[
     openshell_core::sandbox_env::SANDBOX_TOKEN_FILE,
     openshell_core::sandbox_env::K8S_SA_TOKEN_FILE,
     openshell_core::sandbox_env::PROVIDER_SPIFFE_WORKLOAD_API_SOCKET,
+    openshell_core::sandbox_env::WORKSPACE_CONFIG,
 ];
 
 pub fn is_supervisor_only_env_var(key: &str) -> bool {
@@ -52,6 +53,289 @@ fn inject_provider_env(cmd: &mut Command, provider_env: &HashMap<String, String>
         }
         cmd.env(key, value);
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkspaceSubstrateConfig {
+    ForkcellOverlay {
+        volume: String,
+        target: String,
+        backing_path: String,
+        lower_subpath: String,
+        upper_subpath: String,
+        work_subpath: String,
+        merged_subpath: String,
+        checkpoint_id: String,
+    },
+}
+
+pub fn parse_workspace_substrate_config(raw: &str) -> Result<WorkspaceSubstrateConfig> {
+    let value: serde_json::Value = serde_json::from_str(raw).into_diagnostic()?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| miette::miette!("workspace config must be a JSON object"))?;
+    let workspace_type = workspace_string_field(obj, "type")?;
+    match workspace_type {
+        "forkcell_overlay" => {
+            reject_unknown_workspace_fields(
+                obj,
+                &[
+                    "type",
+                    "volume",
+                    "target",
+                    "backing_path",
+                    "lower_subpath",
+                    "upper_subpath",
+                    "work_subpath",
+                    "merged_subpath",
+                    "checkpoint_id",
+                ],
+            )?;
+            let volume = validate_workspace_source(workspace_string_field(obj, "volume")?)?;
+            let target = openshell_core::driver_mounts::validate_container_mount_target(
+                workspace_string_field(obj, "target")?,
+            )
+            .map_err(|err| miette::miette!("{err}"))?;
+            if target != "/sandbox/work" {
+                return Err(miette::miette!(
+                    "forkcell_overlay workspace target must be '/sandbox/work', got '{target}'"
+                ));
+            }
+            let backing_path = openshell_core::driver_mounts::validate_container_mount_target(
+                workspace_string_field(obj, "backing_path")?,
+            )
+            .map_err(|err| miette::miette!("{err}"))?;
+            if backing_path == target {
+                return Err(miette::miette!(
+                    "forkcell_overlay workspace backing_path must differ from target"
+                ));
+            }
+            let lower_subpath = validate_workspace_subpath(
+                "lower_subpath",
+                workspace_string_field(obj, "lower_subpath")?,
+            )?;
+            let upper_subpath = validate_workspace_subpath(
+                "upper_subpath",
+                workspace_string_field(obj, "upper_subpath")?,
+            )?;
+            let work_subpath = validate_workspace_subpath(
+                "work_subpath",
+                workspace_string_field(obj, "work_subpath")?,
+            )?;
+            let merged_subpath = validate_workspace_subpath(
+                "merged_subpath",
+                workspace_string_field(obj, "merged_subpath")?,
+            )?;
+            let checkpoint_id =
+                validate_workspace_source(workspace_string_field(obj, "checkpoint_id")?)?;
+            Ok(WorkspaceSubstrateConfig::ForkcellOverlay {
+                volume,
+                target,
+                backing_path,
+                lower_subpath,
+                upper_subpath,
+                work_subpath,
+                merged_subpath,
+                checkpoint_id,
+            })
+        }
+        other => Err(miette::miette!(
+            "unsupported workspace substrate type '{other}'"
+        )),
+    }
+}
+
+fn workspace_string_field<'a>(
+    obj: &'a serde_json::Map<String, serde_json::Value>,
+    field: &str,
+) -> Result<&'a str> {
+    obj.get(field)
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| miette::miette!("workspace config field '{field}' must be a string"))
+}
+
+fn reject_unknown_workspace_fields(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    allowed: &[&str],
+) -> Result<()> {
+    for field in obj.keys() {
+        if !allowed.contains(&field.as_str()) {
+            return Err(miette::miette!("unknown workspace config field '{field}'"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_workspace_source(value: &str) -> Result<String> {
+    openshell_core::driver_mounts::validate_mount_source(value, "workspace source")
+        .map_err(|err| miette::miette!("{err}"))
+}
+
+fn validate_workspace_subpath(field: &str, value: &str) -> Result<String> {
+    openshell_core::driver_mounts::validate_mount_subpath(value)
+        .map_err(|err| miette::miette!("workspace {field}: {err}"))
+}
+
+pub fn workspace_substrate_config_from_env() -> Result<Option<WorkspaceSubstrateConfig>> {
+    match std::env::var(openshell_core::sandbox_env::WORKSPACE_CONFIG) {
+        Ok(raw) => parse_workspace_substrate_config(&raw).map(Some),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(err) => Err(miette::miette!(
+            "{} is not valid UTF-8: {err}",
+            openshell_core::sandbox_env::WORKSPACE_CONFIG
+        )),
+    }
+}
+
+pub fn prepare_workspace_substrate_from_env() -> Result<Option<WorkspaceSubstrateConfig>> {
+    let Some(config) = workspace_substrate_config_from_env()? else {
+        return Ok(None);
+    };
+    match &config {
+        WorkspaceSubstrateConfig::ForkcellOverlay {
+            volume,
+            target,
+            backing_path,
+            checkpoint_id,
+            ..
+        } => {
+            let plan = plan_workspace_overlay(&config)?;
+            tracing::info!(
+                substrate = "forkcell_overlay",
+                volume = %volume,
+                target = %target,
+                backing_path = %backing_path,
+                lowerdir = %plan.lowerdir.display(),
+                upperdir = %plan.upperdir.display(),
+                workdir = %plan.workdir.display(),
+                mergeddir = %plan.mergeddir.display(),
+                checkpoint_id = %checkpoint_id,
+                metadata_only_restore = true,
+                "Workspace substrate config accepted"
+            );
+            #[cfg(target_os = "linux")]
+            prepare_workspace_overlay_mount(&plan)?;
+        }
+    }
+    Ok(Some(config))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceOverlayPlan {
+    pub target: PathBuf,
+    pub backing_path: PathBuf,
+    pub lowerdir: PathBuf,
+    pub upperdir: PathBuf,
+    pub workdir: PathBuf,
+    pub mergeddir: PathBuf,
+}
+
+pub fn plan_workspace_overlay(config: &WorkspaceSubstrateConfig) -> Result<WorkspaceOverlayPlan> {
+    match config {
+        WorkspaceSubstrateConfig::ForkcellOverlay {
+            target,
+            backing_path,
+            lower_subpath,
+            upper_subpath,
+            work_subpath,
+            merged_subpath,
+            ..
+        } => {
+            let backing_path = PathBuf::from(backing_path);
+            Ok(WorkspaceOverlayPlan {
+                target: PathBuf::from(target),
+                lowerdir: backing_path.join(lower_subpath),
+                upperdir: backing_path.join(upper_subpath),
+                workdir: backing_path.join(work_subpath),
+                mergeddir: backing_path.join(merged_subpath),
+                backing_path,
+            })
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn prepare_workspace_overlay_mount(plan: &WorkspaceOverlayPlan) -> Result<()> {
+    std::fs::create_dir_all(&plan.lowerdir).into_diagnostic()?;
+    std::fs::create_dir_all(&plan.upperdir).into_diagnostic()?;
+    std::fs::create_dir_all(&plan.workdir).into_diagnostic()?;
+    std::fs::create_dir_all(&plan.mergeddir).into_diagnostic()?;
+    std::fs::create_dir_all(&plan.target).into_diagnostic()?;
+    chown_workspace_overlay_runtime_dirs(plan)?;
+
+    if is_mountpoint(&plan.target)? {
+        return Ok(());
+    }
+
+    let source = CString::new("overlay").expect("static overlay source has no NUL");
+    let fstype = CString::new("overlay").expect("static overlay fstype has no NUL");
+    let target = path_to_cstring(&plan.target)?;
+    let options = CString::new(format!(
+        "lowerdir={},upperdir={},workdir={}",
+        plan.lowerdir.display(),
+        plan.upperdir.display(),
+        plan.workdir.display()
+    ))
+    .map_err(|err| miette::miette!("workspace overlay mount options contain NUL: {err}"))?;
+
+    let rc = unsafe {
+        libc::mount(
+            source.as_ptr(),
+            target.as_ptr(),
+            fstype.as_ptr(),
+            0,
+            options.as_ptr().cast(),
+        )
+    };
+    if rc != 0 {
+        return Err(miette::miette!(
+            "failed to mount workspace overlay at {}: {}",
+            plan.target.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn chown_workspace_overlay_runtime_dirs(plan: &WorkspaceOverlayPlan) -> Result<()> {
+    use nix::unistd::chown;
+
+    let user = User::from_name("sandbox")
+        .into_diagnostic()?
+        .ok_or_else(|| miette::miette!("Sandbox user not found: sandbox"))?;
+    let group = Group::from_name("sandbox")
+        .into_diagnostic()?
+        .ok_or_else(|| miette::miette!("Sandbox group not found: sandbox"))?;
+    for path in [&plan.upperdir, &plan.workdir, &plan.mergeddir] {
+        chown(path, Some(user.uid), Some(group.gid)).into_diagnostic()?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn is_mountpoint(path: &Path) -> Result<bool> {
+    let canonical = path.canonicalize().map_err(|err| {
+        miette::miette!("failed to resolve mount target {}: {err}", path.display())
+    })?;
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")
+        .into_diagnostic()
+        .map_err(|err| miette::miette!("failed to read /proc/self/mountinfo: {err}"))?;
+    Ok(mountinfo.lines().any(|line| {
+        let Some(fields) = line.split(" - ").next() else {
+            return false;
+        };
+        let Some(target) = fields.split_whitespace().nth(4) else {
+            return false;
+        };
+        Path::new(target) == canonical
+    }))
+}
+
+#[cfg(target_os = "linux")]
+fn path_to_cstring(path: &Path) -> Result<CString> {
+    CString::new(path.as_os_str().as_bytes())
+        .map_err(|err| miette::miette!("path contains NUL byte: {err}"))
 }
 
 #[cfg(unix)]
@@ -523,6 +807,10 @@ impl ProcessHandle {
         #[cfg(target_os = "linux")]
         let supervisor_identity_mount = supervisor_identity_mount_from_env().map_err(|err| {
             miette::miette!("Failed to prepare supervisor identity isolation: {err}")
+        })?;
+        #[cfg(target_os = "linux")]
+        let _workspace_substrate = prepare_workspace_substrate_from_env().map_err(|err| {
+            miette::miette!("Failed to prepare workspace substrate config: {err}")
         })?;
 
         // Set up process group for signal handling (non-interactive mode only).
@@ -1306,6 +1594,147 @@ mod tests {
             let result = check_runtime_pid_limit_status(status, RuntimePidLimitMode::Warn);
             assert!(result.is_ok());
         }
+    }
+
+    #[test]
+    fn parse_workspace_substrate_accepts_forkcell_overlay() {
+        let config = parse_workspace_substrate_config(
+            r#"{
+                "type": "forkcell_overlay",
+                "volume": "forkcell-work-cellid",
+                "target": "/sandbox/work/",
+                "backing_path": "/var/lib/openshell/workspace",
+                "lower_subpath": "layers/base",
+                "upper_subpath": "layers/run-upper",
+                "work_subpath": "layers/run-work",
+                "merged_subpath": "layers/merged",
+                "checkpoint_id": "chk_123"
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            config,
+            WorkspaceSubstrateConfig::ForkcellOverlay {
+                volume: "forkcell-work-cellid".to_string(),
+                target: "/sandbox/work".to_string(),
+                backing_path: "/var/lib/openshell/workspace".to_string(),
+                lower_subpath: "layers/base".to_string(),
+                upper_subpath: "layers/run-upper".to_string(),
+                work_subpath: "layers/run-work".to_string(),
+                merged_subpath: "layers/merged".to_string(),
+                checkpoint_id: "chk_123".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn plan_workspace_overlay_resolves_backing_subpaths() {
+        let config = parse_workspace_substrate_config(
+            r#"{
+                "type": "forkcell_overlay",
+                "volume": "forkcell-work-cellid",
+                "target": "/sandbox/work",
+                "backing_path": "/var/lib/openshell/workspace",
+                "lower_subpath": "layers/base",
+                "upper_subpath": "layers/run-upper",
+                "work_subpath": "layers/run-work",
+                "merged_subpath": "layers/merged",
+                "checkpoint_id": "chk_123"
+            }"#,
+        )
+        .unwrap();
+
+        let plan = plan_workspace_overlay(&config).unwrap();
+
+        assert_eq!(plan.target, PathBuf::from("/sandbox/work"));
+        assert_eq!(
+            plan.lowerdir,
+            PathBuf::from("/var/lib/openshell/workspace/layers/base")
+        );
+        assert_eq!(
+            plan.upperdir,
+            PathBuf::from("/var/lib/openshell/workspace/layers/run-upper")
+        );
+        assert_eq!(
+            plan.workdir,
+            PathBuf::from("/var/lib/openshell/workspace/layers/run-work")
+        );
+        assert_eq!(
+            plan.mergeddir,
+            PathBuf::from("/var/lib/openshell/workspace/layers/merged")
+        );
+    }
+
+    #[test]
+    fn parse_workspace_substrate_rejects_workspace_root() {
+        let err = parse_workspace_substrate_config(
+            r#"{
+                "type": "forkcell_overlay",
+                "volume": "forkcell-work-cellid",
+                "target": "/sandbox",
+                "backing_path": "/var/lib/openshell/workspace",
+                "lower_subpath": "layers/base",
+                "upper_subpath": "layers/run-upper",
+                "work_subpath": "layers/run-work",
+                "merged_subpath": "layers/merged",
+                "checkpoint_id": "chk_123"
+            }"#,
+        )
+        .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("reserved for the OpenShell workspace")
+        );
+    }
+
+    #[test]
+    fn parse_workspace_substrate_rejects_parent_subpath() {
+        let err = parse_workspace_substrate_config(
+            r#"{
+                "type": "forkcell_overlay",
+                "volume": "forkcell-work-cellid",
+                "target": "/sandbox/work",
+                "backing_path": "/var/lib/openshell/workspace",
+                "lower_subpath": "../base",
+                "upper_subpath": "layers/run-upper",
+                "work_subpath": "layers/run-work",
+                "merged_subpath": "layers/merged",
+                "checkpoint_id": "chk_123"
+            }"#,
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("workspace lower_subpath"));
+    }
+
+    #[test]
+    fn parse_workspace_substrate_rejects_unknown_fields() {
+        let err = parse_workspace_substrate_config(
+            r#"{
+                "type": "forkcell_overlay",
+                "volume": "forkcell-work-cellid",
+                "target": "/sandbox/work",
+                "backing_path": "/var/lib/openshell/workspace",
+                "lower_subpath": "layers/base",
+                "upper_subpath": "layers/run-upper",
+                "work_subpath": "layers/run-work",
+                "merged_subpath": "layers/merged",
+                "checkpoint_id": "chk_123",
+                "bind": "/tmp/unsafe"
+            }"#,
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("unknown workspace config field"));
+    }
+
+    #[test]
+    fn workspace_config_is_supervisor_only() {
+        assert!(is_supervisor_only_env_var(
+            openshell_core::sandbox_env::WORKSPACE_CONFIG
+        ));
     }
 
     #[tokio::test]
